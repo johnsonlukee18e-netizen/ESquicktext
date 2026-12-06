@@ -8,7 +8,7 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $script = @"
 call "$vs\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul || exit /b 1
-cl /nologo /std:c++17 /EHsc /MT /utf-8 /DQT_SELFTEST /D_CRT_SECURE_NO_WARNINGS /Isdk /Foobj\ src\QuickText.cpp ^
+cl /nologo /std:c++17 /EHsc /MT /utf-8 /DQT_SELFTEST /D_CRT_SECURE_NO_WARNINGS /Isdk /Foobj\ QuickText.cpp ^
    /Feobj\selftest.exe /link sdk\EuroScopePlugInDll.lib user32.lib gdi32.lib gdiplus.lib || exit /b 1
 "@
 Set-Content obj\selftest.cmd $script -Encoding ascii

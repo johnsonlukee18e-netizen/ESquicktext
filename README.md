@@ -4,7 +4,7 @@ A small panel on the EuroScope radar screen with your vACC aliases, grouped by p
 Click an alias and it is typed into the command line – EuroScope fills in the data of the
 selected aircraft (`$arr`, `$sid`, `$asquawk`, …). Nothing is sent until you press **Enter**.
 
-![QuickText panel](docs/screenshot.png)
+![QuickText panel](screenshot.png)
 
 - **Groups built from your alias file** – the sections of `alias.txt` become DEL, GND, TWR,
   RAD, VFR, GEN, HELP and AUTO, plus an **A-CDM** group (TOBT, TSAT, EOBT, …) and **FAV**
