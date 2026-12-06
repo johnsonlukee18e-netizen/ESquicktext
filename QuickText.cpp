@@ -36,7 +36,7 @@ using namespace EuroScopePlugIn;
 namespace {
 
 const char* kName = "QuickText";
-const char* kVersion = "1.0.0";
+const char* kVersion = "1.0.2";
 
 struct Item {
     std::string label;
@@ -233,6 +233,26 @@ void LoadAliasFile(const std::string& file, const std::vector<std::pair<std::str
     g_loadInfo += " | aliases: " + std::to_string(en.size());
 }
 
+// AUTOCLIMBLEVEL, AUTOCLIMBALTITUDE, ... -> CLIMBLEVEL, CLIMBALTITUDE: when every alias of a
+// group starts with the same word, the button only shows the part that differs.
+// Only the label changes; the full alias is still typed.
+void StripCommonPrefixes() {
+    for (Group& g : g_groups) {
+        if (g.code == "FAV" || g.items.size() < 2) continue;
+        std::string prefix = g.items[0].label;
+        for (const Item& it : g.items) {
+            size_t n = 0;
+            while (n < prefix.size() && n < it.label.size() && prefix[n] == it.label[n]) ++n;
+            prefix.resize(n);
+        }
+        if (prefix.size() < 3) continue;
+        bool ok = std::all_of(g.items.begin(), g.items.end(),
+                              [&](const Item& it) { return it.label.size() >= prefix.size() + 2; });
+        if (!ok) continue;
+        for (Item& it : g.items) it.label = it.label.substr(prefix.size());
+    }
+}
+
 void LoadAll() {
     g_groups.clear();
     g_loadInfo.clear();
@@ -297,6 +317,7 @@ void LoadAll() {
     LoadAliasFile(g_aliasFile, custom);
     g_groups.erase(std::remove_if(g_groups.begin(), g_groups.end(), [](const Group& g) { return g.items.empty(); }),
                    g_groups.end());
+    StripCommonPrefixes();
     auto rank = [](const Group& g) {
         auto it = std::find(kOrder.begin(), kOrder.end(), g.code);
         return it == kOrder.end() ? 100 : static_cast<int>(it - kOrder.begin());
@@ -494,8 +515,15 @@ void PaintGrid(HDC dc, const View& v, const RECT& panel, const RECT& row, const 
     const int bw = 84, bh = 20, gap = 2, pad = 3, head = 18;
     int cols = n <= 10 ? 1 : n <= 24 ? 2 : n <= 45 ? 3 : 4;
     int rows = (n + cols - 1) / cols;
+    // buttons as wide as the longest label (within reason), so labels are not cut
     int bwide = bw;
-    int gw = pad * 2 + cols * bw + (cols - 1) * gap;
+    for (const Item& it : g.items) {
+        std::wstring wl = Widen(it.label);
+        SIZE ls{};
+        GetTextExtentPoint32W(dc, wl.c_str(), static_cast<int>(wl.size()), &ls);
+        bwide = (std::max)(bwide, (std::min)(static_cast<int>(ls.cx) + 12, 150));  // () dodge windows.h macros
+    }
+    int gw = pad * 2 + cols * bwide + (cols - 1) * gap;
     // the title (icon + description) must fit: widen the buttons if needed
     std::wstring wt = Widen(g.title);
     SIZE ts{};
@@ -758,6 +786,7 @@ int main(int argc, char** argv) {
     for (const char* s : {"IFR", "RBC", "NO FP"}) { Item it; it.label = s; it.hasPl = true; fav.items.push_back(it); }
     g_groups.push_back(fav);
     LoadAliasFile(argv[1], custom);
+    StripCommonPrefixes();
     auto rank = [](const Group& g) {
         auto it = std::find(kOrder.begin(), kOrder.end(), g.code);
         return it == kOrder.end() ? 100 : static_cast<int>(it - kOrder.begin());

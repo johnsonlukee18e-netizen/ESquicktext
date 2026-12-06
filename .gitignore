@@ -2,5 +2,6 @@ out/
 obj/
 dist/
 sdk/
+publish/
 *.user
 .vs/

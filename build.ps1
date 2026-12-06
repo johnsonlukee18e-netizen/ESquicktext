@@ -32,9 +32,10 @@ if (-not $vs) { Write-Error "MSVC C++ tools are not installed." }
 
 $script = @"
 call "$vs\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul || exit /b 1
+rc /nologo /fo obj\QuickText.res QuickText.rc || exit /b 1
 cl /nologo /std:c++17 /O2 /EHsc /MT /W4 /utf-8 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /Isdk /Foobj\ ^
    QuickText.cpp /LD /Feout\QuickText.dll ^
-   /link sdk\EuroScopePlugInDll.lib user32.lib gdi32.lib gdiplus.lib || exit /b 1
+   /link obj\QuickText.res sdk\EuroScopePlugInDll.lib user32.lib gdi32.lib gdiplus.lib || exit /b 1
 "@
 Set-Content obj\build.cmd $script -Encoding ascii
 cmd /c obj\build.cmd
