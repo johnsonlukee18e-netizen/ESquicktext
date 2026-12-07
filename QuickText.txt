@@ -6,11 +6,12 @@ alias_file = ..\..\Alias\alias.txt
 # Custom group made of aliases (moved out of their sections):  group CODE = alias, alias
 group CDM = cdminfo, eobt, tobt, tsat, vdgs, flscdm, flsnra
 
+# FAV - favourite aliases. Right-click an alias in the panel to add or remove it;
+# QuickText updates this line itself.
+fav = ifr, rdclr, rbc, nofp
+
 # FAV - your own buttons:   Label = text
 # The text is typed into the command line, followed by a space.
 # After editing, type in EuroScope:  .qt reload
-IFR     = .ifr
-IFR PL  = ..ifr
-RDY CPY = .rdclr
-RBC     = .rbc
-NO FP   = .nofp
+# Example:
+# HELLO = Good day, radar contact.

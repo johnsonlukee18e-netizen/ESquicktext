@@ -11,6 +11,8 @@ selected aircraft (`$arr`, `$sid`, `$asquawk`, …). Nothing is sent until you p
   with your own buttons. New aliases in an AIRAC update show up automatically.
 - **EN / PL** switch – types `.ifr` or the Polish variant `..ifr`. Aliases without a Polish
   version are dimmed and fall back to English.
+- **Favourites** – right-click any alias to add it to **FAV** (or remove it). Favourite aliases
+  get a ★ in their own group too. The list is saved in `QuickText.txt`.
 - **CLR** – clears the command line.
 - Hover an alias to see its full text. Drag the header to move the panel, right-click it to
   collapse. Position and language are saved in your ASR.
@@ -43,9 +45,11 @@ alias_file = ..\..\Alias\alias.txt
 # custom group made of aliases (they are moved out of their sections)
 group CDM = cdminfo, eobt, tobt, tsat, vdgs, flscdm, flsnra
 
-# FAV buttons:  Label = text
-IFR     = .ifr
-RBC     = .rbc
+# favourite aliases - QuickText updates this line when you right-click an alias
+fav = ifr, rdclr, rbc, nofp
+
+# your own FAV buttons:  Label = text
+HELLO = Good day, radar contact.
 ```
 
 After editing type `.qt reload` in EuroScope. `.qt` shows where the files are.

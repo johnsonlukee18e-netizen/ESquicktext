@@ -36,13 +36,14 @@ using namespace EuroScopePlugIn;
 namespace {
 
 const char* kName = "QuickText";
-const char* kVersion = "1.0.2";
+const char* kVersion = "1.1.0";
 
 struct Item {
     std::string label;
     std::string typeEn, typePl;  // what gets typed
     std::string tipEn, tipPl;    // full text shown as tooltip
     bool hasPl = false;
+    std::string alias;           // lower-case alias name; empty for custom FAV buttons
 };
 
 struct Group {
@@ -54,6 +55,11 @@ struct Group {
 std::vector<Group> g_groups;
 std::string g_aliasFile;
 std::string g_loadInfo;
+std::vector<std::string> g_favs;  // favourite aliases (lower case), in the order they were added
+
+bool IsFav(const std::string& alias) {
+    return !alias.empty() && std::find(g_favs.begin(), g_favs.end(), alias) != g_favs.end();
+}
 
 // ------------------------------------------------------------------ helpers
 std::string DllDir() {
@@ -147,14 +153,32 @@ void WriteDefaultConfig(const std::string& file) {
            "# Custom group made of aliases (moved out of their sections):  group CODE = alias, alias\n"
            "group CDM = " << kDefaultCdm << "\n"
            "\n"
+           "# FAV - favourite aliases. Right-click an alias in the panel to add or remove it;\n"
+           "# QuickText updates this line itself.\n"
+           "fav = ifr, rdclr, rbc, nofp\n"
+           "\n"
            "# FAV - your own buttons:   Label = text\n"
            "# The text is typed into the command line, followed by a space.\n"
            "# After editing, type in EuroScope:  .qt reload\n"
-           "IFR     = .ifr\n"
-           "IFR PL  = ..ifr\n"
-           "RDY CPY = .rdclr\n"
-           "RBC     = .rbc\n"
-           "NO FP   = .nofp\n";
+           "# Example:\n"
+           "# HELLO = Good day, radar contact.\n";
+}
+
+// "a, b .c" -> {"a", "b", "c"}  (lower case, leading dots removed)
+std::vector<std::string> SplitNames(const std::string& v) {
+    std::vector<std::string> names;
+    std::string cur;
+    for (char ch : v + ",") {
+        if (ch == ',' || ch == ' ' || ch == ';' || ch == '\t') {
+            cur = Lower(Trim(cur));
+            while (!cur.empty() && cur[0] == '.') cur.erase(0, 1);
+            if (!cur.empty() && std::find(names.begin(), names.end(), cur) == names.end()) names.push_back(cur);
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    return names;
 }
 
 Group& GroupByCode(const std::string& code, const std::string& title) {
@@ -208,6 +232,7 @@ void LoadAliasFile(const std::string& file, const std::vector<std::pair<std::str
         it.hasPl = p != pl.end();
         it.typePl = it.hasPl ? ".." + name : it.typeEn;
         it.tipPl = it.hasPl ? p->second : it.tipEn + "   (no Polish version)";
+        it.alias = Lower(name);
         return it;
     };
 
@@ -253,17 +278,124 @@ void StripCommonPrefixes() {
     }
 }
 
+using CustomGroups = std::vector<std::pair<std::string, std::vector<std::string>>>;
+
+// Builds all groups from the alias file; FAV = favourite aliases (g_favs) + custom buttons.
+void BuildGroups(const std::string& aliasFile, const CustomGroups& custom, const std::vector<Item>& buttons) {
+    LoadAliasFile(aliasFile, custom);
+    g_groups.erase(std::remove_if(g_groups.begin(), g_groups.end(), [](const Group& g) { return g.items.empty(); }),
+                   g_groups.end());
+    StripCommonPrefixes();
+
+    Group fav{"FAV", "Favourites (right-click: add / remove)", {}};
+    for (const std::string& name : g_favs) {
+        for (const Group& g : g_groups) {
+            auto it = std::find_if(g.items.begin(), g.items.end(), [&](const Item& x) { return x.alias == name; });
+            if (it != g.items.end()) {
+                Item copy = *it;
+                copy.label = Upper(name);  // full name: "CLIMBLEVEL" alone would lose context
+                fav.items.push_back(copy);
+                break;
+            }
+        }
+    }
+    fav.items.insert(fav.items.end(), buttons.begin(), buttons.end());
+    if (!fav.items.empty()) g_groups.push_back(fav);
+
+    auto rank = [](const Group& g) {
+        auto it = std::find(kOrder.begin(), kOrder.end(), g.code);
+        return it == kOrder.end() ? 100 : static_cast<int>(it - kOrder.begin());
+    };
+    std::stable_sort(g_groups.begin(), g_groups.end(), [&](const Group& a, const Group& b) { return rank(a) < rank(b); });
+}
+
+std::string ConfigFile() { return DllDir() + "QuickText.txt"; }
+
+// Rewrites only the "fav = ..." line of QuickText.txt (adds it if missing); every other line,
+// comment and line ending stays as the user wrote it.
+bool SaveFavs() {
+    std::string file = ConfigFile();
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(file, std::ios::binary);
+        std::string l;
+        while (std::getline(in, l)) lines.push_back(l);
+    }
+    bool crlf = std::any_of(lines.begin(), lines.end(), [](const std::string& l) { return !l.empty() && l.back() == '\r'; });
+
+    auto keyOf = [](std::string t, std::string* value) {
+        t = Trim(t);
+        if (t.rfind("\xEF\xBB\xBF", 0) == 0) t = t.substr(3);
+        size_t eq = t.find('=');
+        if (t.empty() || t[0] == '#' || t[0] == ';' || eq == std::string::npos) return std::string();
+        if (value) *value = Trim(t.substr(eq + 1));
+        return Trim(t.substr(0, eq));
+    };
+    bool hasFavLine = std::any_of(lines.begin(), lines.end(),
+                                  [&](const std::string& l) { return _stricmp(keyOf(l, nullptr).c_str(), "fav") == 0; });
+
+    // One-time migration of configs from 1.0.x: buttons like "IFR = .ifr" (one dot, an existing
+    // alias) become favourite aliases, so FAV doesn't show IFR twice. The old line stays as a
+    // comment. "..ifr" (forced Polish) and free text remain custom buttons.
+    if (!hasFavLine) {
+        std::set<std::string> known;
+        for (const Group& g : g_groups)
+            for (const Item& it : g.items)
+                if (!it.alias.empty()) known.insert(it.alias);
+        std::vector<std::string> migrated;
+        for (std::string& l : lines) {
+            std::string v, k = keyOf(l, &v);
+            if (k.empty() || _stricmp(k.c_str(), "alias_file") == 0 || _strnicmp(k.c_str(), "group ", 6) == 0) continue;
+            if (v.size() > 1 && v[0] == '.' && v[1] != '.' && v.find_first_of(" \t") == std::string::npos &&
+                known.count(Lower(v.substr(1)))) {
+                migrated.push_back(Lower(v.substr(1)));
+                l = "# (moved to fav) " + Trim(l) + (crlf ? "\r" : "");
+            }
+        }
+        for (const std::string& f : g_favs)
+            if (std::find(migrated.begin(), migrated.end(), f) == migrated.end()) migrated.push_back(f);
+        g_favs = migrated;
+    }
+
+    std::string value;
+    for (const std::string& f : g_favs) value += (value.empty() ? "" : ", ") + f;
+    std::string favLine = "fav = " + value + (crlf ? "\r" : "");
+
+    bool done = false;
+    for (std::string& l : lines) {
+        if (_stricmp(keyOf(l, nullptr).c_str(), "fav") == 0) {
+            if (!done) { l = favLine; done = true; }
+            else l = "# " + Trim(l) + (crlf ? "\r" : "");  // a second fav line would be ambiguous
+        }
+    }
+    if (!done) {
+        std::string nl = crlf ? "\r" : "";
+        lines.push_back(nl);
+        lines.push_back("# FAV - favourite aliases (right-click an alias in the panel to add or remove it)" + nl);
+        lines.push_back(favLine);
+    }
+    std::string tmp = file + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        for (const std::string& l : lines) out << l << "\n";
+        if (!out) return false;
+    }
+    return MoveFileExA(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
 void LoadAll() {
     g_groups.clear();
     g_loadInfo.clear();
-    std::string cfg = DllDir() + "QuickText.txt";
+    std::string cfg = ConfigFile();
     std::ifstream in(cfg);
     if (!in) {
         WriteDefaultConfig(cfg);
         in.open(cfg);
     }
-    Group fav{"FAV", "Favourites (QuickText.txt)", {}};
-    std::vector<std::pair<std::string, std::vector<std::string>>> custom;
+    std::vector<Item> buttons;
+    g_favs.clear();
+    CustomGroups custom;
     std::string aliasFile = "..\\..\\Alias\\alias.txt", line;
     bool first = true;
     while (std::getline(in, line)) {
@@ -276,29 +408,18 @@ void LoadAll() {
         std::string k = Trim(line.substr(0, eq)), v = Trim(line.substr(eq + 1));
         if (k.empty() || v.empty()) continue;
         if (_stricmp(k.c_str(), "alias_file") == 0) { aliasFile = ToAnsi(v); continue; }
+        if (_stricmp(k.c_str(), "fav") == 0) { g_favs = SplitNames(v); continue; }
         if (_strnicmp(k.c_str(), "group ", 6) == 0) {
             std::string code = Upper(Trim(k.substr(6)));
-            std::vector<std::string> names;
-            std::string cur;
-            for (char ch : v + ",") {
-                if (ch == ',' || ch == ' ' || ch == ';') {
-                    cur = Lower(Trim(cur));
-                    while (!cur.empty() && cur[0] == '.') cur.erase(0, 1);
-                    if (!cur.empty()) names.push_back(cur);
-                    cur.clear();
-                } else {
-                    cur += ch;
-                }
-            }
-            if (!code.empty()) custom.emplace_back(code, names);
+            if (!code.empty()) custom.emplace_back(code, SplitNames(v));
             continue;
         }
         Item it;
         it.label = k;
         it.typeEn = it.typePl = v;
-        it.tipEn = it.tipPl = v;
+        it.tipEn = it.tipPl = v + "   (custom button - edit QuickText.txt)";
         it.hasPl = true;
-        fav.items.push_back(it);
+        buttons.push_back(it);
     }
     // CDM exists even with an older QuickText.txt
     bool hasCdm = std::any_of(custom.begin(), custom.end(), [](const auto& c) { return c.first == "CDM"; });
@@ -312,18 +433,25 @@ void LoadAll() {
         custom.emplace_back("CDM", names);
     }
 
-    if (!fav.items.empty()) g_groups.push_back(fav);
     g_aliasFile = FullPath(aliasFile);
-    LoadAliasFile(g_aliasFile, custom);
-    g_groups.erase(std::remove_if(g_groups.begin(), g_groups.end(), [](const Group& g) { return g.items.empty(); }),
-                   g_groups.end());
-    StripCommonPrefixes();
-    auto rank = [](const Group& g) {
-        auto it = std::find(kOrder.begin(), kOrder.end(), g.code);
-        return it == kOrder.end() ? 100 : static_cast<int>(it - kOrder.begin());
-    };
-    std::stable_sort(g_groups.begin(), g_groups.end(), [&](const Group& a, const Group& b) { return rank(a) < rank(b); });
-    g_loadInfo = "groups: " + std::to_string(g_groups.size()) + g_loadInfo;
+    BuildGroups(g_aliasFile, custom, buttons);
+    g_loadInfo = "groups: " + std::to_string(g_groups.size()) + g_loadInfo +
+                 " | favourites: " + std::to_string(g_favs.size());
+}
+
+// Right-click on an alias: add it to FAV or take it out, and remember that in QuickText.txt.
+bool ToggleFav(const std::string& alias) {
+    if (alias.empty()) return false;
+    std::vector<std::string> before = g_favs;
+    auto it = std::find(g_favs.begin(), g_favs.end(), alias);
+    if (it != g_favs.end()) g_favs.erase(it);
+    else g_favs.push_back(alias);
+    if (!SaveFavs()) {   // file locked / read-only: change nothing rather than lose it on restart
+        g_favs = before;
+        return false;
+    }
+    LoadAll();  // rebuilds FAV (and picks up any other edits of the file)
+    return true;
 }
 
 // ------------------------------------------------------------------ typing
@@ -371,6 +499,21 @@ using namespace Gdiplus;
 Color C(COLORREF c, BYTE a = 255) { return Color(a, GetRValue(c), GetGValue(c), GetBValue(c)); }
 
 // Draws a 16x16 pictogram for a group, top-left at (x, y).
+// Small filled star (favourite marker), centred at (cx, cy) with outer radius r.
+void DrawStar(HDC dc, float cx, float cy, float r, COLORREF color) {
+    Graphics g(dc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    SolidBrush fill(C(color));
+    PointF p[10];
+    for (int i = 0; i < 10; ++i) {
+        double a = -3.14159265 / 2 + i * 3.14159265 / 5;
+        double rr = i % 2 ? r * 0.45 : r;
+        p[i] = PointF(static_cast<REAL>(cx + rr * cos(a)), static_cast<REAL>(cy + rr * sin(a)));
+    }
+    g.FillPolygon(&fill, p, 10);
+}
+
 void DrawGroupIcon(HDC dc, const std::string& code, int x, int y, COLORREF color) {
     Graphics g(dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -470,6 +613,7 @@ const COLORREF kFlash = RGB(58, 117, 80);
 const COLORREF kText = RGB(222, 226, 230);
 const COLORREF kMuted = RGB(130, 138, 146);
 const COLORREF kAccent = RGB(111, 156, 201);
+const COLORREF kStar = RGB(224, 176, 72);
 const COLORREF kDanger = RGB(122, 52, 48);
 const COLORREF kDangerText = RGB(226, 140, 128);
 
@@ -502,11 +646,36 @@ struct View {
     int open = -1;
     int hoverType = 0;
     std::string hoverId;
+    RECT hoverRect{};       // where the hovered object was drawn (radar coordinates)
+    POINT cursorOffset{};   // screen -> radar coordinates, learned from OnOverScreenObject
+    bool haveOffset = false;
     std::string flashId;
     DWORD flashAt = 0;
 };
 
 using AddObject = std::function<void(int type, const std::string& id, RECT r, bool moveable, const std::string& tip)>;
+
+// Our own tooltip: the full alias text, word-wrapped, under (or above) the hovered object.
+// EuroScope's built-in tooltips are not used – they are single-line and need the mouse to rest.
+void PaintTooltip(HDC dc, const std::string& utf8, const RECT& anchor, const RECT& area) {
+    std::wstring w = Widen(utf8);
+    const int maxW = 380, pad = 6;
+    RECT calc{0, 0, maxW, 0};
+    DrawTextW(dc, w.c_str(), -1, &calc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    int tw = calc.right - calc.left, th = calc.bottom - calc.top;
+    int x = anchor.left;
+    int y = anchor.bottom + 4;
+    if (y + th + 2 * pad > area.bottom) y = anchor.top - 4 - th - 2 * pad;  // no room below: go above
+    if (x + tw + 2 * pad > area.right) x = area.right - tw - 2 * pad;
+    if (x < area.left) x = area.left;
+    if (y < area.top) y = area.top;
+    RECT box{x, y, x + tw + 2 * pad, y + th + 2 * pad};
+    Fill(dc, box, RGB(16, 18, 22));
+    Frame(dc, box, kAccent);
+    RECT tr{box.left + pad, box.top + pad, box.right - pad, box.bottom - pad};
+    SetTextColor(dc, kText);
+    DrawTextW(dc, w.c_str(), -1, &tr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+}
 
 void PaintGrid(HDC dc, const View& v, const RECT& panel, const RECT& row, const RECT& area, const AddObject& add) {
     const Group& g = g_groups[v.open];
@@ -521,7 +690,8 @@ void PaintGrid(HDC dc, const View& v, const RECT& panel, const RECT& row, const 
         std::wstring wl = Widen(it.label);
         SIZE ls{};
         GetTextExtentPoint32W(dc, wl.c_str(), static_cast<int>(wl.size()), &ls);
-        bwide = (std::max)(bwide, (std::min)(static_cast<int>(ls.cx) + 12, 150));  // () dodge windows.h macros
+        int need = static_cast<int>(ls.cx) + 12 + (g.code != "FAV" && IsFav(it.alias) ? 18 : 0);  // star
+        bwide = (std::max)(bwide, (std::min)(need, 168));  // () dodge windows.h macros
     }
     int gw = pad * 2 + cols * bwide + (cols - 1) * gap;
     // the title (icon + description) must fit: widen the buttons if needed
@@ -560,14 +730,30 @@ void PaintGrid(HDC dc, const View& v, const RECT& panel, const RECT& row, const 
         else if (v.hoverType == kObjItem && v.hoverId == id) bg = kHover;
         Fill(dc, b, bg);
         bool fallback = v.polish && !it.hasPl;  // PL selected but only EN exists
-        RECT tb = b; tb.left += 4; tb.right -= 3;
+        bool star = g.code != "FAV" && IsFav(it.alias);  // marks the alias at its original place
+        RECT tb = b; tb.left += star ? 12 : 4; tb.right -= star ? 12 : 3;
         Text(dc, it.label, tb, fallback ? kMuted : kText, DT_CENTER);
-        add(kObjItem, id, b, false, v.polish ? it.tipPl : it.tipEn);
+        if (star) DrawStar(dc, static_cast<float>(b.left) + 8.0f, (b.top + b.bottom) / 2.0f, 4.6f, kStar);
+        std::string tip = v.polish ? it.tipPl : it.tipEn;
+        if (!it.alias.empty())
+            tip += IsFav(it.alias) ? "\r\n\r\nRight-click: remove from FAV" : "\r\n\r\nRight-click: add to FAV";
+        add(kObjItem, id, b, false, tip);
     }
 }
 
-void PaintPanel(HDC dc, View& v, const RECT& area, const AddObject& add) {
+void PaintPanel(HDC dc, View& v, const RECT& area, const AddObject& addRaw) {
     if (v.open >= static_cast<int>(g_groups.size())) v.open = -1;
+    // Register objects without EuroScope tooltips; remember the hovered one for our own tooltip.
+    bool hoverFound = false;
+    std::string hoverTip;
+    AddObject add = [&](int type, const std::string& id, RECT r, bool mov, const std::string& tip) {
+        if (type == v.hoverType && id == v.hoverId) {
+            hoverFound = true;
+            v.hoverRect = r;
+            hoverTip = tip;
+        }
+        addRaw(type, id, r, mov, "");
+    };
     HFONT font = MakeFont(12, FW_SEMIBOLD);
     HFONT fontSmall = MakeFont(11, FW_NORMAL);
     HGDIOBJ oldFont = SelectObject(dc, font);
@@ -630,8 +816,14 @@ void PaintPanel(HDC dc, View& v, const RECT& area, const AddObject& add) {
 
     SelectObject(dc, fontSmall);
     if (v.open >= 0 && !v.collapsed) PaintGrid(dc, v, panel, openRow, area, add);
-    v.hoverType = 0;  // re-armed by OnOverScreenObject while the mouse stays on an object
-    v.hoverId.clear();
+
+    if (!hoverFound) {  // the hovered object is gone (group closed, list reloaded)
+        v.hoverType = 0;
+        v.hoverId.clear();
+    } else if (!hoverTip.empty() && v.hoverType != kObjHandle) {
+        SelectObject(dc, fontSmall);
+        PaintTooltip(dc, hoverTip, v.hoverRect, area);
+    }
 
     SelectObject(dc, oldFont);
     DeleteObject(font);
@@ -639,6 +831,7 @@ void PaintPanel(HDC dc, View& v, const RECT& area, const AddObject& add) {
 }
 
 // ------------------------------------------------------------------ EuroScope glue
+void Notify(const std::string& utf8);  // message in the QuickText chat tab, defined below
 class QuickTextScreen : public CRadarScreen {
 public:
     void OnAsrContentLoaded(bool) override {
@@ -652,16 +845,34 @@ public:
 
     void OnRefresh(HDC dc, int phase) override {
         if (phase != REFRESH_PHASE_AFTER_LISTS) return;
+        // EuroScope only tells us when the mouse is over one of our objects, never when it
+        // leaves – so check the real cursor position against the hovered object.
+        if (v_.hoverType && v_.haveOffset && !dragging_) {
+            POINT s{};
+            if (GetCursorPos(&s)) {
+                POINT p{s.x - v_.cursorOffset.x, s.y - v_.cursorOffset.y};
+                if (!PtInRect(&v_.hoverRect, p)) {
+                    v_.hoverType = 0;
+                    v_.hoverId.clear();
+                }
+            }
+        }
         PaintPanel(dc, v_, GetRadarArea(), [this](int type, const std::string& id, RECT r, bool mov, const std::string& tip) {
             std::string t = ToAnsi(tip);  // ES tooltips are ANSI
             AddScreenObject(type, id.c_str(), r, mov, t.c_str());
         });
     }
 
-    void OnOverScreenObject(int type, const char* id, POINT, RECT) override {
-        if (type != v_.hoverType || v_.hoverId != id) {
+    void OnOverScreenObject(int type, const char* id, POINT pt, RECT area) override {
+        POINT s{};
+        if (GetCursorPos(&s)) {  // learn how radar coordinates map to the screen
+            v_.cursorOffset = {s.x - pt.x, s.y - pt.y};
+            v_.haveOffset = true;
+        }
+        if (type != v_.hoverType || v_.hoverId != id) {  // refresh only when something changes
             v_.hoverType = type;
             v_.hoverId = id;
+            v_.hoverRect = area;
             RequestRefresh();
         }
     }
@@ -680,14 +891,29 @@ public:
         } else if (type == kObjGroup && button == BUTTON_LEFT) {
             int g = atoi(id);
             v_.open = v_.open == g ? -1 : g;
-        } else if (type == kObjItem && button == BUTTON_LEFT) {
+        } else if (type == kObjItem && (button == BUTTON_LEFT || button == BUTTON_RIGHT)) {
             int g = -1, i = -1;
             if (sscanf_s(id, "%d:%d", &g, &i) == 2 && g >= 0 && g < static_cast<int>(g_groups.size()) &&
                 i >= 0 && i < static_cast<int>(g_groups[g].items.size())) {
-                const Item& it = g_groups[g].items[i];
-                v_.flashId = id;
-                v_.flashAt = GetTickCount();
-                TypeIntoEuroScope(v_.polish ? it.typePl : it.typeEn);
+                const Item it = g_groups[g].items[i];  // copy: ToggleFav rebuilds g_groups
+                if (button == BUTTON_LEFT) {
+                    v_.flashId = id;
+                    v_.flashAt = GetTickCount();
+                    TypeIntoEuroScope(v_.polish ? it.typePl : it.typeEn);
+                } else if (it.alias.empty()) {
+                    Notify("\"" + it.label + "\" is a custom button - edit QuickText.txt to change it.");
+                } else {
+                    // keep the same group open although indexes may shift (FAV can appear/disappear)
+                    std::string openCode = g_groups[v_.open >= 0 ? v_.open : g].code;
+                    bool wasOpen = v_.open >= 0;
+                    if (ToggleFav(it.alias)) {  // the star / FAV list is the feedback
+                        v_.open = -1;
+                        for (size_t k = 0; wasOpen && k < g_groups.size(); ++k)
+                            if (g_groups[k].code == openCode) v_.open = static_cast<int>(k);
+                    } else {
+                        Notify("Could not save QuickText.txt - favourites not changed.");
+                    }
+                }
             }
         }
         RequestRefresh();
@@ -745,6 +971,8 @@ public:
         return false;
     }
 
+    void Tell(const std::string& utf8) { Say(utf8.c_str()); }
+
 private:
     void Say(const char* utf8) {
         std::string msg = ToAnsi(utf8);
@@ -753,6 +981,10 @@ private:
 };
 
 QuickTextPlugin* g_plugin = nullptr;
+
+void Notify(const std::string& utf8) {
+    if (g_plugin) g_plugin->Tell(utf8);
+}
 ULONG_PTR g_gdiplus = 0;
 
 void StartGdiplus() {
@@ -777,21 +1009,59 @@ void __declspec(dllexport) EuroScopePlugInExit() {
 #ifdef QT_SELFTEST
 // Test harness (not part of the plugin): parses alias.txt and renders the panel to a BMP.
 //   selftest.exe <alias.txt> <out.bmp> [open group code] [PL]
+// selftest.exe SAVETEST  – checks that SaveFavs only rewrites the fav line (QuickText.txt next to the exe)
+int SaveTest() {
+    std::string file = ConfigFile();
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << "# my config\r\nalias_file = ..\\x.txt\r\nfav = ifr, rbc\r\nHELLO = Good day\r\n";
+    }
+    g_favs = {"ifr", "rbc", "taxi"};
+    bool ok1 = SaveFavs();
+    std::ifstream in(file, std::ios::binary);
+    std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    printf("--- with fav line (save=%d)\n%s", ok1, all.c_str());
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << "alias_file = ..\\x.txt\nHELLO = Good day\n";
+    }
+    g_favs = {"to"};
+    bool ok2 = SaveFavs();
+    std::ifstream in2(file, std::ios::binary);
+    std::string all2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+    printf("--- without fav line (save=%d)\n%s", ok2, all2.c_str());
+    in2.close();
+
+    // config from 1.0.x + user right-clicks TAXI
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << "# QuickText - one button per line:   Label = text\r\n\r\nIFR     = .ifr\r\nIFR PL  = ..ifr\r\n"
+               "RDY CPY = .rdclr\r\nRBC     = .rbc\r\nNO FP   = .nofp\r\nHELLO = Good day\r\n";
+    }
+    g_groups.clear();
+    Group g{"DEL", "", {}};
+    for (const char* a : {"ifr", "rdclr", "rbc", "nofp", "taxi"}) { Item it; it.alias = a; g.items.push_back(it); }
+    g_groups.push_back(g);
+    g_favs = {"taxi"};
+    bool ok3 = SaveFavs();
+    std::ifstream in3(file, std::ios::binary);
+    std::string all3((std::istreambuf_iterator<char>(in3)), std::istreambuf_iterator<char>());
+    printf("--- migration from 1.0.x (save=%d)\n%s", ok3, all3.c_str());
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && _stricmp(argv[1], "SAVETEST") == 0) return SaveTest();
     if (argc < 3) return 2;
     StartGdiplus();
-    std::vector<std::pair<std::string, std::vector<std::string>>> custom = {
-        {"CDM", {"cdminfo", "eobt", "tobt", "tsat", "vdgs", "flscdm", "flsnra"}}};
-    Group fav{"FAV", "Favourites (QuickText.txt)", {}};
-    for (const char* s : {"IFR", "RBC", "NO FP"}) { Item it; it.label = s; it.hasPl = true; fav.items.push_back(it); }
-    g_groups.push_back(fav);
-    LoadAliasFile(argv[1], custom);
-    StripCommonPrefixes();
-    auto rank = [](const Group& g) {
-        auto it = std::find(kOrder.begin(), kOrder.end(), g.code);
-        return it == kOrder.end() ? 100 : static_cast<int>(it - kOrder.begin());
-    };
-    std::stable_sort(g_groups.begin(), g_groups.end(), [&](const Group& a, const Group& b) { return rank(a) < rank(b); });
+    CustomGroups custom = {{"CDM", {"cdminfo", "eobt", "tobt", "tsat", "vdgs", "flscdm", "flsnra"}}};
+    g_favs = {"ifr", "rbc", "nofp", "taxi", "to", "autoclimblevel"};
+    Item button;
+    button.label = "HELLO";
+    button.typeEn = button.typePl = button.tipEn = button.tipPl = "Good day";
+    button.hasPl = true;
+    BuildGroups(argv[1], custom, {button});
     for (const Group& g : g_groups) printf("%-5s %3zu  %s\n", g.code.c_str(), g.items.size(), g.title.c_str());
 
     const int W = 760, H = 560;
